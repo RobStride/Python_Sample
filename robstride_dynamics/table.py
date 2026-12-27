@@ -21,26 +21,27 @@ MODEL_MIT_POSITION_TABLE = {
 """Position scaling range for MIT frame, in rad"""
 
 
+# CAN 2.0 Type 1 and Type 2 wire scales, RobStride manuals §4.1.
 MODEL_MIT_VELOCITY_TABLE = {
-    "rs-00": 50,
+    "rs-00": 33,
     "rs-01": 44,
     "rs-02": 44,
-    "rs-03": 50,
+    "rs-03": 20,
     "rs-04": 15,
-    "rs-05": 33,
-    "rs-06": 20,
+    "rs-05": 50,
+    "rs-06": 50,
 }
 """Velocity scaling range for MIT frame, in rad/s"""
 
 
 MODEL_MIT_TORQUE_TABLE = {
-    "rs-00": 17,
+    "rs-00": 14,
     "rs-01": 17,
     "rs-02": 17,
     "rs-03": 60,
     "rs-04": 120,
-    "rs-05": 17,
-    "rs-06": 60,
+    "rs-05": 5.5,
+    "rs-06": 36,
 }
 """Torque scaling range for MIT frame, in Nm"""
 
