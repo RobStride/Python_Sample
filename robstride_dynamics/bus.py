@@ -353,9 +353,9 @@ class RobstrideBus:
         position_u16, velocity_u16, torque_i16, temperature_u16 = struct.unpack(">HHHH", data)
 
         # normalize the data
-        position = (float(position_u16) / 0x7FFF - 1.) * MODEL_MIT_POSITION_TABLE[model]
-        velocity = (float(velocity_u16) / 0x7FFF - 1.) * MODEL_MIT_VELOCITY_TABLE[model]
-        torque = (float(torque_i16) / 0x7FFF - 1.) * MODEL_MIT_TORQUE_TABLE[model]
+        position = (float(position_u16) / (0xFFFF / 2) - 1.) * MODEL_MIT_POSITION_TABLE[model]
+        velocity = (float(velocity_u16) / (0xFFFF / 2) - 1.) * MODEL_MIT_VELOCITY_TABLE[model]
+        torque = (float(torque_i16) / (0xFFFF / 2) - 1.) * MODEL_MIT_TORQUE_TABLE[model]
         temperature = float(temperature_u16) * 0.1
         return position, velocity, torque, temperature
 
@@ -457,18 +457,16 @@ class RobstrideBus:
             velocity = velocity * calibration["direction"]
             torque = torque * calibration["direction"]
 
-        position = np.clip(position, -MODEL_MIT_POSITION_TABLE[model], MODEL_MIT_POSITION_TABLE[model])
-        position_u16 = int(((position / MODEL_MIT_POSITION_TABLE[model]) + 1.) * 0x7FFF)
-        position_u16 = np.clip(position_u16, 0x0, 0xFFFF)
-        velocity = np.clip(velocity, -MODEL_MIT_VELOCITY_TABLE[model], MODEL_MIT_VELOCITY_TABLE[model])
-        velocity_u16 = int(((velocity / MODEL_MIT_VELOCITY_TABLE[model]) + 1.) * 0x7FFF)
-        velocity_u16 = np.clip(velocity_u16, 0x0, 0xFFFF)
-        kp = np.clip(kp, 0., MODEL_MIT_KP_TABLE[model])
+        position = np.clip(float(position), -MODEL_MIT_POSITION_TABLE[model], MODEL_MIT_POSITION_TABLE[model])
+        position_u16 = int(((position / MODEL_MIT_POSITION_TABLE[model]) + 1.) * (0xFFFF / 2))
+        velocity = np.clip(float(velocity), -MODEL_MIT_VELOCITY_TABLE[model], MODEL_MIT_VELOCITY_TABLE[model])
+        velocity_u16 = int(((velocity / MODEL_MIT_VELOCITY_TABLE[model]) + 1.) * (0xFFFF / 2))
+        kp = np.clip(float(kp), 0., MODEL_MIT_KP_TABLE[model])
         kp_u16 = int((kp / MODEL_MIT_KP_TABLE[model]) * 0xFFFF)
-        kd = np.clip(kd, 0., MODEL_MIT_KD_TABLE[model])
+        kd = np.clip(float(kd), 0., MODEL_MIT_KD_TABLE[model])
         kd_u16 = int((kd / MODEL_MIT_KD_TABLE[model]) * 0xFFFF)
-        torque_u16 = int((torque / MODEL_MIT_TORQUE_TABLE[model] + 1.) * 0x7FFF)
-        torque_u16 = np.clip(torque_u16, 0x0, 0xFFFF)
+        torque = np.clip(float(torque), -MODEL_MIT_TORQUE_TABLE[model], MODEL_MIT_TORQUE_TABLE[model])
+        torque_u16 = int((torque / MODEL_MIT_TORQUE_TABLE[model] + 1.) * (0xFFFF / 2))
 
         data = struct.pack(">HHHH", position_u16, velocity_u16, kp_u16, kd_u16)
 
