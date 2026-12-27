@@ -162,7 +162,7 @@ class RobstrideBus:
             case np.int8:
                 value, _, _ = struct.unpack("<bBH", response)
             case np.uint16:
-                value, _ = struct.unpack("<hH", response)
+                value, _ = struct.unpack("<HH", response)
             case np.int16:
                 value, _ = struct.unpack("<hH", response)
             case np.uint32:
