@@ -152,6 +152,11 @@ class RobstrideBus:
         device_id = self.motors[motor].id
         param_id, param_dtype, param_name = parameter_type
 
+        # The RS01 and RS06 CAN 2.0 tables put ElecOffset at 0x302C.
+        # Use a custom (index, dtype, name) for other firmware layouts.
+        if parameter_type == ParameterType.MEASURED_TORQUE and self.motors[motor].model in ("rs-01", "rs-06"):
+            param_id = 0x302D
+
         data = struct.pack("<HHL", param_id, 0x00, 0x00)
         self.transmit(CommunicationType.READ_PARAMETER, self.host_id, device_id, data)
         response = self.receive_read_frame()
