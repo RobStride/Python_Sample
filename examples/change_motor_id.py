@@ -84,6 +84,10 @@ def main() -> None:
                 f"or old ID 0x{OLD_MOTOR_ID:02X}. Power-cycle the motor and scan the bus."
             )
 
+        if (old_response[0] != OLD_MOTOR_ID or new_response[0] != NEW_MOTOR_ID
+                or old_response[1] != new_response[1] or result[1] != old_response[1]):
+            raise RuntimeError("Cannot verify the same motor at the new ID")
+
         print(
             "ID change complete: "
             f"0x{OLD_MOTOR_ID:02X} -> 0x{NEW_MOTOR_ID:02X}"
