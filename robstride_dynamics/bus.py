@@ -6,8 +6,10 @@ This file contains the definitions of the RobstrideBus class, which wraps around
 """
 
 
+from collections import deque
 from dataclasses import dataclass
 from functools import cached_property
+import math
 import struct
 import time
 from typing import TypeAlias
@@ -63,6 +65,9 @@ class RobstrideBus:
         # host ID needs to be greater than actuator ID to achieve optimal performance
         # here we simply set it to the maximum possible value
         self.host_id = 0xFF
+        # Single-reader bus. Preserve interleaved replies only until their
+        # transaction expires or a new command targets the same motor.
+        self._pending = deque(maxlen=64)
 
     def __len__(self):
         return len(self.motors)
@@ -101,6 +106,7 @@ class RobstrideBus:
                 f"Do not call `{self.__class__.__name__}.connect()` twice."
             )
 
+        self._pending.clear()
         self.channel_handler = can.interface.Bus(
             interface="socketcan",
             channel=self.channel,
@@ -239,45 +245,56 @@ class RobstrideBus:
             data=data,
         )
 
+        self._pending = deque(
+            (item for item in self._pending if (item[1][1] & 0xFF) != device_id),
+            maxlen=self._pending.maxlen,
+        )
         self.channel_handler.send(frame)
 
     def receive(self, timeout: float | None = None) -> tuple[int, int, int, bytes] | None:
-        """
-        Receive a response from the motor.
+        """Read a classic extended data frame. A timeout of zero polls once."""
+        return self._receive_matching(lambda *_: True, timeout)
 
-        The CAN Extended ID field is separated into three parts:
-        - Communication type (bit 28~24)
-        - Extra data (bit 23~8)
-        - Device ID (bit 7~0)
+    def _receive_matching(self, matches, timeout: float | None = None, *, active_id=None):
+        # A noisy bus must not restart the timeout on every unrelated frame.
+        timeout = 0.1 if timeout is None else timeout
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("Expected a finite nonnegative timeout")
+        now = time.monotonic()
+        deadline = now + timeout
+        for item in list(self._pending):
+            arrival, response = item
+            if now - arrival > 0.1:
+                self._pending.remove(item)
+            elif matches(*response):
+                self._pending.remove(item)
+                return response
 
-        CAN ID fields are Little Endian, and the data field is Big Endian.
-
-        Returns:
-            tuple: (communication_type, extra_data, device_id, data)
-        """
-
-        start_time = time.time()
-
-        while timeout is None or time.time() - start_time < timeout:
-            frame = self.channel_handler.recv(timeout=timeout)
-
-            if not frame:
-                print("WARNING: Received no response from the motor")
+        first = True
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and not (first and timeout == 0):
                 return None
-
-            if not frame.is_extended_id:
-                # communication type 0 (device ID) will be recognized as a non-extended ID frame
-                # this is common while the motor drops off and reconnects, it will send this frame
-                # on the bus
+            first = False
+            frame = self.channel_handler.recv(timeout=max(0.0, remaining))
+            if frame is None:
+                return None
+            if (not frame.is_extended_id or getattr(frame, "is_remote_frame", False)
+                    or getattr(frame, "is_error_frame", False) or getattr(frame, "is_fd", False)
+                    or len(frame.data) != 8 or getattr(frame, "dlc", 8) != 8):
                 continue
-
-            break
-
-        communication_type = (frame.arbitration_id >> 24) & 0x1F
-        extra_data = (frame.arbitration_id >> 8) & 0xFFFF
-        host_id = frame.arbitration_id & 0xFF
-
-        return communication_type, extra_data, host_id, frame.data
+            identifier = int(frame.arbitration_id)
+            response = (
+                (identifier >> 24) & 0x1F, (identifier >> 8) & 0xFFFF,
+                identifier & 0xFF, bytes(frame.data),
+            )
+            if matches(*response):
+                return response
+            kind, extra, dest, _ = response
+            if (dest == self.host_id and kind in (CommunicationType.OPERATION_STATUS,
+                                                  CommunicationType.FAULT_REPORT)
+                    and (extra & 0xFF) != active_id and (extra & 0xFF) in self.ids):
+                self._pending.append((time.monotonic(), response))
 
     def receive_status_frame(self, motor: str) -> tuple[float, float, float, float]:
         """
@@ -286,23 +303,30 @@ class RobstrideBus:
         Returns:
             tuple: (position, velocity, torque, temperature)
         """
-        received_frame = self.receive(timeout=0.1)
-        if not received_frame:
+        device = self.motors[motor]
+
+        def is_reply(kind, extra, host, data):
+            if host != self.host_id or (extra & 0xFF) != device.id:
+                return False
+            if kind == CommunicationType.FAULT_REPORT:
+                return True
+            return kind == CommunicationType.OPERATION_STATUS
+
+        received_frame = self._receive_matching(is_reply, timeout=0.1, active_id=device.id)
+        if received_frame is None:
             raise RuntimeError(f"No response from the motor {motor}")
-        communication_type, extra_data, host_id, data = received_frame
+        communication_type, extra_data, _, data = received_frame
 
         model = self.motors[motor].model
         # unpack the extra data field
         # since we already pre-unpacked the extra data field out, the shifting
         # will be 8 less than the number specified in the datasheet
-        # status_mode = (extra_data >> 14) & 0x03
         status_uncalibrated = (extra_data >> 13) & 0x01
         status_stall = (extra_data >> 12) & 0x01
         status_magnetic_encoder_fault = (extra_data >> 11) & 0x01
         status_overtemperature = (extra_data >> 10) & 0x01
         status_overcurrent = (extra_data >> 9) & 0x01
         status_undervoltage = (extra_data >> 8) & 0x01
-        device_id = (extra_data >> 0) & 0xFF
 
         if status_uncalibrated:
             print(f"WARNING: {motor} is uncalibrated")
@@ -316,12 +340,6 @@ class RobstrideBus:
             print(f"WARNING: {motor} is overcurrent")
         if status_undervoltage:
             print(f"WARNING: {motor} is undervoltage")
-        if device_id != self.motors[motor].id:
-            print(f"WARNING: Invalid device ID, got {device_id}, expected {self.motors[motor].id}")
-
-        assert (
-            (communication_type in [CommunicationType.OPERATION_STATUS, CommunicationType.FAULT_REPORT])
-        ), f"Invalid communication type, got {communication_type}"
 
         if communication_type == CommunicationType.FAULT_REPORT:
             fault_value, warning_value = struct.unpack("<LL", data)
