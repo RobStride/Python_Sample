@@ -326,7 +326,7 @@ class RobstrideBus:
         if communication_type == CommunicationType.FAULT_REPORT:
             fault_value, warning_value = struct.unpack("<LL", data)
             warning_motor_overtemperature = (warning_value >> 0) & 0x01
-            fault_stall_current = (warning_value >> 14) & 0x01
+            fault_stall_current = (fault_value >> 14) & 0x01
             fault_encoder_uncalibrated = (fault_value >> 7) & 0x01
             fault_overvoltage = (fault_value >> 3) & 0x01
             fault_undervoltage = (fault_value >> 2) & 0x01
@@ -347,7 +347,10 @@ class RobstrideBus:
                 print(f"FAULT: {motor} stalled")
             if warning_motor_overtemperature:
                 print(f"WARNING: {motor} overtemperature")
-            raise RuntimeError(f"Received fault frame from {motor}: {data}")
+            raise RuntimeError(
+                f"Received fault frame from {motor}: "
+                f"fault=0x{fault_value:08X}, warning=0x{warning_value:08X}"
+            )
 
         # unpack the data
         position_u16, velocity_u16, torque_i16, temperature_u16 = struct.unpack(">HHHH", data)
