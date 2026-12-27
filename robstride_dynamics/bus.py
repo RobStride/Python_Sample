@@ -117,14 +117,23 @@ class RobstrideBus:
                 f"Try running `{self.__class__.__name__}.connect()` first."
             )
 
-        if disable_torque:
-            for motor in self.motors:
-                self.disable(motor)
-            print("Torque disabled for all motors.")
-
-        self.channel_handler.shutdown()
-        self.channel_handler = None
-        print(f"{self.__class__.__name__} disconnected.")
+        errors = []
+        try:
+            if disable_torque:
+                for motor, device in self.motors.items():
+                    try:
+                        self.disable(motor)
+                    except Exception as exc:
+                        errors.append(f"{motor} (ID {device.id}) stop unconfirmed: {exc}")
+        finally:
+            try:
+                self.channel_handler.shutdown()
+            except Exception as exc:
+                errors.append(f"transport shutdown failed: {exc}")
+            finally:
+                self.channel_handler = None
+        if errors:
+            raise RuntimeError("; ".join(errors))
 
     @classmethod
     def scan_channel(cls, channel: str, start_id: int = 1, end_id: int = 255) -> dict[int, list[int]]:
