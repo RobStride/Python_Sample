@@ -6,8 +6,10 @@ This file contains the definitions of the RobstrideBus class, which wraps around
 """
 
 
+from collections import deque
 from dataclasses import dataclass
 from functools import cached_property
+import math
 import struct
 import time
 from typing import TypeAlias
@@ -57,12 +59,16 @@ class RobstrideBus:
             print("WARNING: No calibration provided")
 
         self.channel_handler = None
+        self._known_uuids: dict[str, bytes] = {}
         self._comm_success: int
         self._no_error: int
 
         # host ID needs to be greater than actuator ID to achieve optimal performance
         # here we simply set it to the maximum possible value
         self.host_id = 0xFF
+        # Single-reader bus. Preserve interleaved replies only until their
+        # transaction expires or a new command targets the same motor.
+        self._pending = deque(maxlen=64)
 
     def __len__(self):
         return len(self.motors)
@@ -83,7 +89,7 @@ class RobstrideBus:
     def models(self) -> list[str]:
         return [m.model for m in self.motors.values()]
 
-    @cached_property
+    @property
     def ids(self) -> list[int]:
         return [m.id for m in self.motors.values()]
 
@@ -101,11 +107,13 @@ class RobstrideBus:
                 f"Do not call `{self.__class__.__name__}.connect()` twice."
             )
 
+        self._pending.clear()
         self.channel_handler = can.interface.Bus(
             interface="socketcan",
             channel=self.channel,
             bitrate=self.bitrate,
         )
+        self._known_uuids.clear()
         print(f"{self.__class__.__name__} connected.")
 
     def disconnect(self, disable_torque: bool = True) -> None:
@@ -239,45 +247,56 @@ class RobstrideBus:
             data=data,
         )
 
+        self._pending = deque(
+            (item for item in self._pending if (item[1][1] & 0xFF) != device_id),
+            maxlen=self._pending.maxlen,
+        )
         self.channel_handler.send(frame)
 
     def receive(self, timeout: float | None = None) -> tuple[int, int, int, bytes] | None:
-        """
-        Receive a response from the motor.
+        """Read a classic extended data frame. A timeout of zero polls once."""
+        return self._receive_matching(lambda *_: True, timeout)
 
-        The CAN Extended ID field is separated into three parts:
-        - Communication type (bit 28~24)
-        - Extra data (bit 23~8)
-        - Device ID (bit 7~0)
+    def _receive_matching(self, matches, timeout: float | None = None, *, active_id=None):
+        # A noisy bus must not restart the timeout on every unrelated frame.
+        timeout = 0.1 if timeout is None else timeout
+        if not math.isfinite(timeout) or timeout < 0:
+            raise ValueError("Expected a finite nonnegative timeout")
+        now = time.monotonic()
+        deadline = now + timeout
+        for item in list(self._pending):
+            arrival, response = item
+            if now - arrival > 0.1:
+                self._pending.remove(item)
+            elif matches(*response):
+                self._pending.remove(item)
+                return response
 
-        CAN ID fields are Little Endian, and the data field is Big Endian.
-
-        Returns:
-            tuple: (communication_type, extra_data, device_id, data)
-        """
-
-        start_time = time.time()
-
-        while timeout is None or time.time() - start_time < timeout:
-            frame = self.channel_handler.recv(timeout=timeout)
-
-            if not frame:
-                print("WARNING: Received no response from the motor")
+        first = True
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0 and not (first and timeout == 0):
                 return None
-
-            if not frame.is_extended_id:
-                # communication type 0 (device ID) will be recognized as a non-extended ID frame
-                # this is common while the motor drops off and reconnects, it will send this frame
-                # on the bus
+            first = False
+            frame = self.channel_handler.recv(timeout=max(0.0, remaining))
+            if frame is None:
+                return None
+            if (not frame.is_extended_id or getattr(frame, "is_remote_frame", False)
+                    or getattr(frame, "is_error_frame", False) or getattr(frame, "is_fd", False)
+                    or len(frame.data) != 8 or getattr(frame, "dlc", 8) != 8):
                 continue
-
-            break
-
-        communication_type = (frame.arbitration_id >> 24) & 0x1F
-        extra_data = (frame.arbitration_id >> 8) & 0xFFFF
-        host_id = frame.arbitration_id & 0xFF
-
-        return communication_type, extra_data, host_id, frame.data
+            identifier = int(frame.arbitration_id)
+            response = (
+                (identifier >> 24) & 0x1F, (identifier >> 8) & 0xFFFF,
+                identifier & 0xFF, bytes(frame.data),
+            )
+            if matches(*response):
+                return response
+            kind, extra, dest, _ = response
+            if (dest == self.host_id and kind in (CommunicationType.OPERATION_STATUS,
+                                                  CommunicationType.FAULT_REPORT)
+                    and (extra & 0xFF) != active_id and (extra & 0xFF) in self.ids):
+                self._pending.append((time.monotonic(), response))
 
     def receive_status_frame(self, motor: str) -> tuple[float, float, float, float]:
         """
@@ -377,12 +396,14 @@ class RobstrideBus:
         Ping the motor by ID.
         """
         self.transmit(CommunicationType.GET_DEVICE_ID, self.host_id, device_id)
-        response = self.receive(timeout)
-        if not response:
+        response = self._receive_matching(
+            lambda kind, extra, dest, data: (
+                kind == CommunicationType.GET_DEVICE_ID and extra == device_id and dest == 0xFE
+            ), timeout,
+        )
+        if response is None:
             return None
-        communication_type, device_id, check, uuid = response
-        print(f"ID: {device_id}, UUID: {uuid}")
-        return device_id, uuid
+        return device_id, response[3]
 
     def read_id(self, motor: str, timeout: float | None = None):
         """
@@ -390,6 +411,8 @@ class RobstrideBus:
         """
         device_id = self.motors[motor].id
         response = self.ping_by_id(device_id, timeout)
+        if response is not None and response[0] == device_id:
+            self._known_uuids[motor] = bytes(response[1])
         return response
 
     def enable(self, motor: str):
@@ -413,19 +436,24 @@ class RobstrideBus:
         Write the ID of the motor.
         """
         device_id = self.motors[motor].id
-        # Type-7 ID change uses the 16-bit extra field as:
-        # high byte = new actuator ID, low byte = host ID.
+        if not 1 <= new_id <= 0xFF or new_id in self.ids:
+            raise ValueError(f"Invalid or already configured motor ID: {new_id}")
         extra_data = (new_id << 8) | self.host_id
         self.transmit(CommunicationType.SET_DEVICE_ID, extra_data, device_id)
-        response = self.receive()
-        if not response:
+        response = self._receive_matching(
+            lambda kind, extra, dest, data: (
+                kind == CommunicationType.GET_DEVICE_ID and extra == new_id and dest == 0xFE
+            )
+        )
+        if response is None:
             return None
-        communication_type, extra_data, host_id, uuid = response
-        new_device_id = (extra_data >> 8) & 0xFF
-        print(f"new ID: {new_device_id}, UUID: {uuid}")
-
-        self.motors[motor].id = new_id
-        return new_device_id, uuid
+        _, confirmed_id, _, uuid = response
+        known_uuid = self._known_uuids.get(motor)
+        if known_uuid is not None and uuid != known_uuid:
+            raise RuntimeError("ID change acknowledgement came from a different motor")
+        self._known_uuids[motor] = uuid
+        self.motors[motor].id = confirmed_id
+        return confirmed_id, uuid
 
     def write_operation_frame(
         self,
