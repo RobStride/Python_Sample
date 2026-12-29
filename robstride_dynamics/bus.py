@@ -59,6 +59,7 @@ class RobstrideBus:
             print("WARNING: No calibration provided")
 
         self.channel_handler = None
+        self._known_uuids: dict[str, bytes] = {}
         self._comm_success: int
         self._no_error: int
 
@@ -88,7 +89,7 @@ class RobstrideBus:
     def models(self) -> list[str]:
         return [m.model for m in self.motors.values()]
 
-    @cached_property
+    @property
     def ids(self) -> list[int]:
         return [m.id for m in self.motors.values()]
 
@@ -112,6 +113,7 @@ class RobstrideBus:
             channel=self.channel,
             bitrate=self.bitrate,
         )
+        self._known_uuids.clear()
         print(f"{self.__class__.__name__} connected.")
 
     def disconnect(self, disable_torque: bool = True) -> None:
@@ -409,6 +411,8 @@ class RobstrideBus:
         """
         device_id = self.motors[motor].id
         response = self.ping_by_id(device_id, timeout)
+        if response is not None and response[0] == device_id:
+            self._known_uuids[motor] = bytes(response[1])
         return response
 
     def enable(self, motor: str):
@@ -432,19 +436,24 @@ class RobstrideBus:
         Write the ID of the motor.
         """
         device_id = self.motors[motor].id
-        # Type-7 ID change uses the 16-bit extra field as:
-        # high byte = new actuator ID, low byte = host ID.
+        if not 1 <= new_id <= 0xFF or new_id in self.ids:
+            raise ValueError(f"Invalid or already configured motor ID: {new_id}")
         extra_data = (new_id << 8) | self.host_id
         self.transmit(CommunicationType.SET_DEVICE_ID, extra_data, device_id)
-        response = self.receive()
-        if not response:
+        response = self._receive_matching(
+            lambda kind, extra, dest, data: (
+                kind == CommunicationType.GET_DEVICE_ID and extra == new_id and dest == 0xFE
+            )
+        )
+        if response is None:
             return None
-        communication_type, extra_data, host_id, uuid = response
-        new_device_id = (extra_data >> 8) & 0xFF
-        print(f"new ID: {new_device_id}, UUID: {uuid}")
-
-        self.motors[motor].id = new_id
-        return new_device_id, uuid
+        _, confirmed_id, _, uuid = response
+        known_uuid = self._known_uuids.get(motor)
+        if known_uuid is not None and uuid != known_uuid:
+            raise RuntimeError("ID change acknowledgement came from a different motor")
+        self._known_uuids[motor] = uuid
+        self.motors[motor].id = confirmed_id
+        return confirmed_id, uuid
 
     def write_operation_frame(
         self,
