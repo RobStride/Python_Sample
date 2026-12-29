@@ -69,7 +69,10 @@ def main() -> None:
     try:
         # Switch the motor to operation control mode (run_mode = 0).
         # 切换到运控模式 (run_mode = 0)
+        bus.disable(MOTOR_NAME)
         bus.write(MOTOR_NAME, ParameterType.MODE, 0)
+        if bus.read(MOTOR_NAME, ParameterType.MODE) != 0:
+            raise RuntimeError("Motor did not confirm operation control mode")
 
         # Enable torque output. The motor will hold its current position
         # until we start sending operation frames.
